@@ -38,19 +38,29 @@ _last_request_started = None
 
 def _htbr_post(path, payload, access_token=None):
     global _last_request_started
-    if _last_request_started is not None:
-        remaining = 3 - (time.monotonic() - _last_request_started)
-        if remaining > 0:
-            time.sleep(remaining)
     headers = {"Accept": "application/json"}
     if access_token:
         headers["Authorization"] = f"Bearer {access_token}"
-    _last_request_started = time.monotonic()
-    try:
-        response = requests.post(f"{API_BASE}{path}", json=payload, headers=headers,
-                                 timeout=60, allow_redirects=False)
-    except requests.RequestException as exc:
-        raise RuntimeError(f"华泰柏瑞接口连接失败（{path}，{type(exc).__name__}）") from None
+    attempts = 3
+    for attempt in range(1, attempts + 1):
+        if _last_request_started is not None:
+            remaining = 3 - (time.monotonic() - _last_request_started)
+            if remaining > 0:
+                time.sleep(remaining)
+        _last_request_started = time.monotonic()
+        try:
+            response = requests.post(f"{API_BASE}{path}", json=payload, headers=headers,
+                                     timeout=(20, 60), allow_redirects=False)
+            break
+        except requests.exceptions.ConnectTimeout:
+            if attempt == attempts:
+                raise RuntimeError(f"华泰柏瑞接口连接失败（{path}，ConnectTimeout）："
+                                   f"{attempts} 次连接尝试均未收到 HTTP 响应") from None
+            delay = 3 * attempt
+            print(f"华泰柏瑞 {path}：第 {attempt}/{attempts} 次连接超时，{delay} 秒后重试", flush=True)
+            time.sleep(delay)
+        except requests.RequestException as exc:
+            raise RuntimeError(f"华泰柏瑞接口请求失败（{path}，{type(exc).__name__}）") from None
     try:
         body = response.json()
     except ValueError:
