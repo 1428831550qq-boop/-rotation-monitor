@@ -1,17 +1,13 @@
-import requests  # 数据源改走 a-stock-api Worker（不再依赖 akshare）
+import requests  # 华泰柏瑞 ETF Skill 指数日行情
 import pandas as pd
 import numpy as np
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import os
 
 
-# 自建 Worker 鉴权：密钥只从环境变量读取，绝不写进代码或提交历史
-def _worker_headers(extra=None):
-    h = dict(extra or {})
-    k = os.environ.get("A_STOCK_API_KEY", "")
-    if k:
-        h["X-API-Key"] = k
-    return h
+import time
+import uuid
+from functools import lru_cache
 
 import math
 import io
@@ -34,25 +30,126 @@ INITIAL_CAPITAL = 1_000_000
 BACKTEST_START = "2016-08-03"
 
 # ─── 数据获取 ───────────────────────────────────────────────────
-API_BASE = "https://a-stock-api.wj4020410.workers.dev"
+# 华泰柏瑞 ETF Skill 网关
+API_BASE = "https://esa.huatai-pb.com/api/v1"
+HTBR_SKILL_ID = "htbr-etf-skill"
+_last_request_started = None
+
+
+def _htbr_post(path, payload, access_token=None):
+    global _last_request_started
+    if _last_request_started is not None:
+        remaining = 3 - (time.monotonic() - _last_request_started)
+        if remaining > 0:
+            time.sleep(remaining)
+    headers = {"Accept": "application/json"}
+    if access_token:
+        headers["Authorization"] = f"Bearer {access_token}"
+    _last_request_started = time.monotonic()
+    try:
+        response = requests.post(f"{API_BASE}{path}", json=payload, headers=headers,
+                                 timeout=60, allow_redirects=False)
+    except requests.RequestException as exc:
+        raise RuntimeError(f"华泰柏瑞接口连接失败（{path}，{type(exc).__name__}）") from None
+    try:
+        body = response.json()
+    except ValueError:
+        raise RuntimeError(f"华泰柏瑞接口没有返回 JSON（{path}，HTTP {response.status_code}）") from None
+    if not isinstance(body, dict):
+        raise RuntimeError(f"华泰柏瑞接口响应结构不符（{path}，HTTP {response.status_code}）")
+    return response.status_code, body
+
+
+def _htbr_error_code(body):
+    error = body.get("error")
+    code = error.get("code") if isinstance(error, dict) else None
+    if isinstance(code, str) and re.fullmatch(r"[A-Z_]{1,32}", code):
+        return code
+    return "未提供错误代码"
+
+
+@lru_cache(maxsize=1)
+def _htbr_access_token():
+    api_key = os.environ.get("A_STOCK_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("GitHub Actions 未收到 A_STOCK_API_KEY，请配置仓库的 Repository secret")
+    status, body = _htbr_post("/auth/token", {
+        "apiKey": api_key,
+        "skillId": HTBR_SKILL_ID,
+        "nonce": str(uuid.uuid4()),
+        "timestamp": int(time.time()),
+    })
+    data = body.get("data")
+    token = data.get("accessToken") if isinstance(data, dict) else None
+    if status != 200 or not body.get("success") or not isinstance(token, str) or not token:
+        raise RuntimeError(f"华泰柏瑞鉴权失败：HTTP {status}，{_htbr_error_code(body)}")
+    return token
+
+
+def _htbr_invoke(api_id, payload):
+    path = f"/business/{api_id}:invoke"
+    status, body = _htbr_post(path, payload, _htbr_access_token())
+    if status == 401 and _htbr_error_code(body) in {"TOKEN_EXPIRED", "TOKEN_INVALID"}:
+        _htbr_access_token.cache_clear()
+        status, body = _htbr_post(path, payload, _htbr_access_token())
+    if status != 200 or not body.get("success") or not isinstance(body.get("data"), dict):
+        raise RuntimeError(f"华泰柏瑞 {api_id} 失败：HTTP {status}，{_htbr_error_code(body)}")
+    return body["data"]
+
+
+def _hldb_quote_code(code):
+    resolved = _htbr_invoke("index-resolve", {"secuCode": code})
+    candidates = resolved.get("candidates") or []
+    if not isinstance(candidates, list) or len(candidates) != 1:
+        raise RuntimeError(f"华泰柏瑞未唯一匹配指数 {code}，请在技能中核对指数代码与授权")
+    candidate = candidates[0]
+    quote_code = candidate.get("gilCode") if isinstance(candidate, dict) else None
+    if not isinstance(quote_code, str) or not quote_code.startswith(f"{code}."):
+        raise RuntimeError(f"华泰柏瑞未返回指数 {code} 可用的日行情代码")
+    return quote_code
+
 
 def fetch_index_data(code, market="sh", start_date="20100101"):
-    # 数据源统一改走 a-stock-api Worker（Cloudflare），彻底去掉对 akshare / 腾讯/中证接口的直连依赖。
-    try:
-        if code == "H30269":
-            j = requests.get(f"{API_BASE}/api/csindex", params={"symbol": code, "start": "20160803"}, timeout=60, headers=_worker_headers()).json()
-            df = pd.DataFrame(j.get("data", []))
-        else:
-            symbol = f"sz{code}" if market == "sz" else f"sh{code}"
-            j = requests.get(f"{API_BASE}/api/kline", params={"symbol": symbol, "start": "2010-01-01"}, timeout=60, headers=_worker_headers()).json()
-            df = pd.DataFrame(j.get("data", []))
-        if df is None or len(df) == 0:
-            return None
-        df["date"] = pd.to_datetime(df["date"])
-        return df
-    except Exception as e:
-        print("fetch_index_data error:", e)
-        return None
+    if code == HLDB_CODE:
+        quote_code = _hldb_quote_code(code)
+        start_date = BACKTEST_START
+    else:
+        quote_code = f"{code}.{market.upper()}"
+        start_date = pd.Timestamp(start_date).date().isoformat()
+
+    data = _htbr_invoke("index-daily-quote", {
+        "indexCodes": [quote_code],
+        "beginDate": start_date,
+        "endDate": datetime.now(timezone(timedelta(hours=8))).date().isoformat(),
+    })
+    records = data.get("records")
+    if not isinstance(records, list) or not records:
+        raise RuntimeError(f"华泰柏瑞未返回 {quote_code} 的指数日线，请核对行情权限和覆盖范围")
+    rows = []
+    for record in records:
+        if not isinstance(record, dict):
+            raise RuntimeError(f"{quote_code} 的日线记录结构不符")
+        returned_code = str(record.get("indexCode") or "").strip()
+        returned_gilcode = str(record.get("gilcode") or "").strip()
+        if (returned_code not in {code, quote_code} and returned_gilcode != quote_code
+                or returned_gilcode and returned_gilcode != quote_code):
+            raise RuntimeError(f"华泰柏瑞返回的指数与 {quote_code} 不符")
+        rows.append({"date": record.get("tradingDay"), "open": record.get("openPrice"),
+                     "close": record.get("closePrice")})
+
+    df = pd.DataFrame(rows)
+    df["date"] = pd.to_datetime(df["date"], errors="coerce")
+    df["open"] = pd.to_numeric(df["open"], errors="coerce")
+    df["close"] = pd.to_numeric(df["close"], errors="coerce")
+    if df["date"].isna().any() or (~np.isfinite(df["close"]) | (df["close"] <= 0)).any():
+        raise RuntimeError(f"{quote_code} 的日线存在无效日期或收盘点位")
+    if df["date"].duplicated().any():
+        raise RuntimeError(f"{quote_code} 返回了重复交易日，请核对数据源")
+    df["open"] = df["open"].where(np.isfinite(df["open"]) & (df["open"] > 0))
+    df = df.sort_values("date").reset_index(drop=True)
+    print(f"华泰柏瑞 {quote_code}：{len(df)} 条日线，最新交易日 {df['date'].iloc[-1].date()}", flush=True)
+    return df
+
 
 def normalize(df, date_col, close_col, open_col=None):
     cols = [date_col, close_col]
@@ -527,6 +624,9 @@ def generate_page():
     if "date" in hldb_df.columns: hldb = normalize(hldb_df, "date", "close", opts_hldb_open)
     elif "日期" in hldb_df.columns: hldb = normalize(hldb_df, "日期", "收盘", opts_hldb_open)
     else: raise RuntimeError("无法识别红利低波数据列名")
+
+    if cyb["date"].iloc[-1] != hldb["date"].iloc[-1]:
+        raise RuntimeError("两只指数的最新交易日不一致，保留上一次页面，数据补齐后再更新")
 
     merged = pd.merge(cyb, hldb, on="date", how="inner", suffixes=("_cyb", "_hldb"))
     merged = merged.dropna(subset=["close_cyb", "close_hldb"]).reset_index(drop=True)
@@ -1247,7 +1347,7 @@ td:first-child {{ text-align: left; font-weight: 600; }}
 
   <!-- Footer -->
   <div class="footer">
-    <p>数据来源：自建 a-stock-api Worker</p>
+    <p>数据来源：华泰柏瑞 ETF Skill 指数日行情</p>
     <p>策略逻辑：创业板与红利低波指数轮动，基于比值阈值判断</p>
     <p>⚠️ 本页面数据仅供参考，不构成投资建议</p>
     <p style="margin-top:4px;"><a href="javascript:location.reload()">刷新页面</a> 获取最新数据</p>
