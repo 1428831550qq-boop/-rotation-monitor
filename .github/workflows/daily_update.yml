@@ -37,6 +37,11 @@ jobs:
       - name: 生成监控页面
         run: python .github/workflows/generate_page.py
 
+      - name: 检查华泰柏瑞网络
+        continue-on-error: true
+        run: |
+          curl -sS --connect-timeout 10 --max-time 20 -o /dev/null -w "HTTP %{http_code}\n" "https://esa.huatai-pb.com/api/v1/auth/token"
+
       - name: 同步完整 index.html 到 main 分支（供 EdgeOne Pages 检出）
         run: |
           # 数据有效性守卫：关键产物必须存在、非空且 JSON 合法。
